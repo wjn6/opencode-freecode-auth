@@ -120,7 +120,25 @@ export const FreecodePlugin = async ({ client } = {}) => {
     let account = cache.get(secret.token);
     if (account) {
       if (secret.refreshToken) account.refreshToken = secret.refreshToken;
-      diag(`cache hit: mi=${account.machineIdentity?.length ?? 0}b`);
+      // 命中缓存时补齐可能缺失的设备身份与密钥，避免用空头请求上游
+      if (!account.machineIdentity && secret.machineIdentity) {
+        account.machineIdentity = secret.machineIdentity;
+      }
+      if (!account.dpopJwk && secret.dpopJwk) {
+        account.dpopJwk = secret.dpopJwk;
+      }
+      if (!account.machineSeed && secret.machineSeed) {
+        account.machineSeed = secret.machineSeed;
+      }
+      if (!account.installation && secret.installation) {
+        account.installation = secret.installation;
+      }
+      if (!account.machineIdentity && account.machineSeed) {
+        account.machineIdentity = await machineIdentityHeader(account.machineSeed);
+      }
+      diag(
+        `cache hit: mi=${account.machineIdentity?.length ?? 0}b jwk=${Boolean(account.dpopJwk)}`,
+      );
       return account;
     }
 
