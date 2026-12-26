@@ -31,9 +31,18 @@ import {
 
 const PROVIDER = "freecode";
 // 诊断始终写入固定文件，便于在宿主里排查（文件很小，只在出问题时看）
-const DIAG = "C:\\Users\\Admin\\Desktop\\freecode\\plugin-diag.log";
+// 诊断日志会同步写盘，每个请求几十毫秒，默认关闭。
+// 排查时设 FREECODE_DIAG=<绝对路径> 再重启网关。
+const DIAG = (() => {
+  try {
+    return process?.env?.FREECODE_DIAG ?? "";
+  } catch {
+    return "";
+  }
+})();
 
 function diag(message) {
+  if (!DIAG) return;
   try {
     appendFileSync(DIAG, `${new Date().toISOString()} ${message}\n`);
   } catch {}
@@ -107,14 +116,36 @@ function slugify(text) {
     .slice(0, 64);
 }
 
-// 上游唯一的模型 id；目录拉取后会被真实值覆盖
-let UPSTREAM_ID = "free";
-// 面板显示名 → 上游真实 id
-const MODEL_ALIAS = {};
+// 上游模型 id。多账号共用同一个上游，但这里的值只由目录决定，
+// 放在实例内以免多账号并发构建模型表时互相覆盖。
+const DEFAULT_UPSTREAM_ID = "free";
 
 export const FreecodePlugin = async ({ client } = {}) => {
-  // token → 运行态账号，避免重复注册与重复派生密钥
+  // 面板显示名 → 上游真实 id，按实例隔离
+  const modelAlias = new Map();
+  let upstreamId = DEFAULT_UPSTREAM_ID;
+
+  // 运行态账号缓存。
+  //
+  // 不能用 token 做 key：refresh 之后 token 会变，若按 token 索引就会
+  // 每次换票都 miss，进而重新派生密钥与设备身份，最终被上游判定
+  // device_verification_required。这里用「设备身份指纹」做 key，
+  // 同一份 secret 始终落到同一个运行态对象。
   const cache = new Map();
+
+  function cacheKeyOf(secret) {
+    // 优先用不随 token 轮换而变化的材料
+    if (secret.machineSeed?.machineId) return `seed:${secret.machineSeed.machineId}`;
+    if (secret.installation) return `inst:${secret.installation}`;
+    if (secret.machineIdentity) return `mi:${secret.machineIdentity.slice(-32)}`;
+    return `token:${secret.token}`;
+  }
+
+  /** token 变化时把缓存迁移到新键，避免旧键持有过期对象。 */
+  function rebind(account, oldKey, newKey) {
+    if (oldKey && oldKey !== newKey) cache.delete(oldKey);
+    cache.set(newKey, account);
+  }
 
   async function accountFor(getAuth) {
     let auth = {};
@@ -132,7 +163,8 @@ export const FreecodePlugin = async ({ client } = {}) => {
     );
     if (!secret.token) return null;
 
-    let account = cache.get(secret.token);
+    const cacheKey = cacheKeyOf(secret);
+    let account = cache.get(cacheKey);
     if (account) {
       if (secret.refreshToken) account.refreshToken = secret.refreshToken;
       // 命中缓存时补齐可能缺失的设备身份与密钥，避免用空头请求上游
@@ -168,7 +200,7 @@ export const FreecodePlugin = async ({ client } = {}) => {
       _dirty:
         !secret.dpopJwk || !secret.machineSeed || !secret.installation || !secret.machineIdentity,
     };
-    cache.set(secret.token, account);
+    cache.set(cacheKey, account);
     diag(`cache new: mi=${account.machineIdentity?.length ?? 0}b`);
 
     // 首次派生的材料回写，保证下次仍是同一台设备
@@ -207,14 +239,35 @@ export const FreecodePlugin = async ({ client } = {}) => {
       body: String(error?.message ?? error),
     }));
     diag(`get-session => ok=${result.ok} status=${result.status} ${String(result.body ?? "").slice(0, 160)}`);
-    if (result.ok) account._registered = true;
+    if (result.ok) {
+      account._registered = true;
+      // 注册成功说明当前设备身份被上游接受，记录时间用于排查
+      account._registeredAt = Date.now();
+    }
     return result.ok;
+  }
+
+  /**
+   * 上游认为设备没验证：清掉注册标记，重新注册一次。
+   * device_verification_required 是 403，不能靠 401 分支兜住。
+   */
+  async function reRegister(account) {
+    account._registered = false;
+    const ok = await ensureRegistered(account);
+    diag(`re-register => ${ok}`);
+    return ok;
   }
 
   async function refresh(account) {
     if (!account.refreshToken) return false;
     if (!account._refreshing) {
       account._refreshing = (async () => {
+        const oldKey = cacheKeyOf({
+          token: account.accessToken,
+          machineSeed: account.machineSeed,
+          installation: account.installation,
+          machineIdentity: account.machineIdentity,
+        });
         const result = await refreshAccessToken(account);
         diag(`refresh => ok=${result.ok} status=${result.status} ${result.error ?? ""}`);
         if (!result.ok) return false;
@@ -222,6 +275,17 @@ export const FreecodePlugin = async ({ client } = {}) => {
         if (result.refreshToken) account.refreshToken = result.refreshToken;
         account._registered = false;
         await ensureRegistered(account);
+        // token 变了，把缓存键同步过去，避免下次 miss 后重复派生身份
+        rebind(
+          account,
+          oldKey,
+          cacheKeyOf({
+            token: account.accessToken,
+            machineSeed: account.machineSeed,
+            installation: account.installation,
+            machineIdentity: account.machineIdentity,
+          }),
+        );
         return true;
       })().finally(() => {
         account._refreshing = undefined;
@@ -248,8 +312,9 @@ export const FreecodePlugin = async ({ client } = {}) => {
       const id = String(row?.id ?? "").trim();
       if (!id) continue;
       const label = String(row.label ?? row.name ?? id).trim();
-      UPSTREAM_ID = id;
-      MODEL_ALIAS[id] = slugify(label) || id;
+      upstreamId = id;
+      modelAlias.set(slugify(label) || id, id);
+      modelAlias.set(id, id);
       // 上游把一切都叫 free，面板上不好认。这里直接以真实名称为 id，
       // 上游原名记在别名表里，请求时再换回去。
       const visible = slugify(label) || id;
@@ -415,6 +480,8 @@ export const FreecodePlugin = async ({ client } = {}) => {
         return {
           // AI SDK 只追加 /messages，baseURL 必须自带 /v1
           baseURL: `${API_ORIGIN}/api/workspace/inference/v1`,
+          // 占位即可：真实凭据在下面 fetch 里按 DPoP 方案重写，
+          // 且必须在每次请求时取当前 token，不能用创建时的快照。
           apiKey: account.accessToken,
           fetch: async (input, init = {}) => {
             let url = typeof input === "string" ? input : input.url;
@@ -431,7 +498,7 @@ export const FreecodePlugin = async ({ client } = {}) => {
                 const raw = typeof body === "string" ? body : null;
                 if (raw && raw.includes('"model"')) {
                   const parsed = JSON.parse(raw);
-                  const upstream = MODEL_ALIAS[parsed.model] ?? UPSTREAM_ID;
+                  const upstream = modelAlias.get(parsed.model) ?? upstreamId;
                   if (typeof parsed.model === "string" && parsed.model !== upstream) {
                     const requested = parsed.model;
                     parsed.model = upstream;
@@ -489,6 +556,22 @@ export const FreecodePlugin = async ({ client } = {}) => {
                 diag(`retry after refresh => ${res.status}`);
               }
             }
+
+            // 设备身份被拒（403 device_verification_required）：
+            // 重新注册一次后重试。这条不走 401，必须单独处理。
+            // 只在本次调用内重试一次，避免注册失败时无限循环。
+            if (res.status === 403) {
+              const peek403 = await res.clone().text().catch(() => "");
+              if (/device|verif/i.test(peek403)) {
+                diag("403 device rejected, re-registering");
+                const ok = await reRegister(account);
+                if (ok) {
+                  res = await send();
+                  diag(`retry after re-register => ${res.status}`);
+                }
+              }
+            }
+
             if (!res.ok) {
               const peek = await res.clone().text().catch(() => "");
               diag(`upstream ${res.status} ${url} :: ${peek.slice(0, 200)}`);
