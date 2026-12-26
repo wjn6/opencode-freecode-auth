@@ -318,14 +318,20 @@ export const FreecodePlugin = async ({ client } = {}) => {
                 const machineIdentity = await machineIdentityHeader(machineSeed);
                 const installation = crypto.randomUUID();
                 const exp = tokenExpiry(result.accessToken);
+                // 宿主校验：带 refresh 即视为 oauth，且 access / refresh 必须是
+                // 字符串、expires 必须是有限数（毫秒时间戳），否则报
+                // "Plugin returned invalid OAuth credentials"。
+                const expires = Number.isFinite(exp) && exp > 0 ? exp : Date.now() + 3600_000;
 
-                diag(`device login ok, exp=${exp ? new Date(exp).toISOString() : "-"}`);
+                diag(`device login ok, exp=${new Date(expires).toISOString()}`);
 
                 return {
-                  type: "oauth",
+                  // 宿主只认 type:"success"；其它值会报 "Sign-in was not completed"
+                  type: "success",
                   access: result.accessToken,
-                  refresh: result.refreshToken,
-                  expires: exp || undefined,
+                  refresh: result.refreshToken ?? "",
+                  accountId: result.accessToken.slice(-8),
+                  expires,
                   metadata: {
                     dpopJwk: JSON.stringify(result.dpopJwk),
                     machineSeed: JSON.stringify(machineSeed),
