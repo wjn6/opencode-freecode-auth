@@ -97,6 +97,20 @@ const SESSION_HEADERS = new Set([
 // freecode 对会话 id 的形状要求（runtime.mjs: SAFE_CONVERSATION_ID）
 const CONVERSATION_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
+/** "DeepSeek 4.1 Flash 12-14" → "deepseek-4.1-flash-12-14" */
+function slugify(text) {
+  return String(text ?? "")
+    .toLowerCase()
+    .replace(/[^a-z0-9.]+/g, "-")
+    .replace(/^[-.]+|[-.]+$/g, "")
+    .slice(0, 64);
+}
+
+// 上游唯一的模型 id；目录拉取后会被真实值覆盖
+let UPSTREAM_ID = "free";
+// 面板显示名 → 上游真实 id
+const MODEL_ALIAS = {};
+
 export const FreecodePlugin = async ({ client } = {}) => {
   // token → 运行态账号，避免重复注册与重复派生密钥
   const cache = new Map();
@@ -232,9 +246,20 @@ export const FreecodePlugin = async ({ client } = {}) => {
     for (const row of rows) {
       const id = String(row?.id ?? "").trim();
       if (!id) continue;
-      out[id] = {
-        name: row.label ?? row.name ?? id,
-        limit: { context: 200000, output: 32768 },
+      const label = String(row.label ?? row.name ?? id).trim();
+      UPSTREAM_ID = id;
+      MODEL_ALIAS[id] = slugify(label) || id;
+      // 上游把一切都叫 free，面板上不好认。这里直接以真实名称为 id，
+      // 上游原名记在别名表里，请求时再换回去。
+      const visible = slugify(label) || id;
+      out[visible] = {
+        id: visible,
+        name: label,
+        // 上游真实模型 id：网关把它当作实际发给上游的 model 字段
+        api: { id },
+        // 实测：上下文 1,048,576（超出 413）；输出上限 32768
+        // （请求 65536 也只返回 32768 并 finish=length）
+        limit: { context: 1048576, output: 32768 },
         reasoning: true,
         tool_call: true,
         modalities: { input: ["text", "image"] },
@@ -289,8 +314,10 @@ export const FreecodePlugin = async ({ client } = {}) => {
         name: "Freecode",
         npm: "@ai-sdk/anthropic",
         api: `${API_ORIGIN}/api/workspace/inference/v1`,
-        models: buildModels(null),
+        models: {},
       };
+      // 静态种子也必须是真实模型名，否则网关会在目录刷新前用旧 key 拒绝请求。
+      Object.assign(cfg.provider[PROVIDER].models, buildModels(null));
     },
 
     auth: {
@@ -395,6 +422,25 @@ export const FreecodePlugin = async ({ client } = {}) => {
             }
             const method = (init.method ?? "GET").toUpperCase();
 
+            // 面板上用的是真实模型名，上游只认 free。
+            // 请求时把 model 换回上游 id。
+            let body = init.body;
+            if (method === "POST" && body && /\/messages$/.test(url)) {
+              try {
+                const raw = typeof body === "string" ? body : null;
+                if (raw && raw.includes('"model"')) {
+                  const parsed = JSON.parse(raw);
+                  const upstream = MODEL_ALIAS[parsed.model] ?? UPSTREAM_ID;
+                  if (typeof parsed.model === "string" && parsed.model !== upstream) {
+                    const requested = parsed.model;
+                    parsed.model = upstream;
+                    body = JSON.stringify(parsed);
+                    diag(`model remap ${requested} -> ${upstream}`);
+                  }
+                }
+              } catch {}
+            }
+
             // 会话粘性由宿主负责（x-session-id / x-session-affinity /
             // x-opencode-session 等），插件只把它转译成 freecode 认的
             // x-freecode-conversation，让同一会话落同一个上游桶，prompt cache
@@ -430,7 +476,7 @@ export const FreecodePlugin = async ({ client } = {}) => {
                   `inst=${headers.get("x-freecode-installation") ?? "-"} ` +
                   `ua=${headers.get("user-agent") ?? "-"} ver=${headers.get("x-freecode-version") ?? "-"}`,
               );
-              return fetch(url, { ...init, headers });
+              return fetch(url, { ...init, headers, ...(body !== init.body ? { body } : {}) });
             };
 
             let res = await send();
@@ -445,6 +491,79 @@ export const FreecodePlugin = async ({ client } = {}) => {
             if (!res.ok) {
               const peek = await res.clone().text().catch(() => "");
               diag(`upstream ${res.status} ${url} :: ${peek.slice(0, 200)}`);
+
+              // 上下文超限时上游给的是可读提示，网关会改写成笼统的 4xx，
+              // 这里把真实原因带出去，调用方才知道该压缩历史。
+              if (
+                res.status === 413 ||
+                /bigger than the model accepts/i.test(peek)
+              ) {
+                return new Response(
+                  JSON.stringify({
+                    type: "error",
+                    error: {
+                      type: "invalid_request_error",
+                      code: "context_too_long",
+                      message:
+                        "输入超过模型上下文上限（约 1,048,576 tokens），请压缩历史或开启新会话。",
+                    },
+                  }),
+                  { status: 413, headers: { "content-type": "application/json" } },
+                );
+              }
+            }
+
+            // 上游在输入顶到上下文上限时会返回 200 + finish_reason:"length" +
+            // 空正文，调用方只会看到“答非所问”。这里转成明确的错误。
+            if (res.ok && method === "POST" && /\/messages$/.test(url)) {
+              const wantsStream = (() => {
+                try {
+                  return Boolean(JSON.parse(String(body)).stream);
+                } catch {
+                  return false;
+                }
+              })();
+              if (!wantsStream) {
+                const peek = await res.clone().text().catch(() => "");
+                let emptyTruncated = false;
+                try {
+                  const parsed = JSON.parse(peek);
+                  const blocks = Array.isArray(parsed?.content) ? parsed.content : [];
+                  const hasText = blocks.some(
+                    (b) => (b?.type === "text" && b.text) || b?.type === "tool_use",
+                  );
+                  // 上游的停止原因是 max_tokens（Anthropic 原叫 max_tokens，
+                  // 网关会转成 length），两种都认。
+                  const truncated =
+                    parsed?.stop_reason === "length" ||
+                    parsed?.stop_reason === "max_tokens";
+                  emptyTruncated = !hasText && truncated;
+                } catch {}
+                if (emptyTruncated) {
+                  const inputTokens = Number(parsed?.usage?.input_tokens ?? 0);
+                  // 输入接近上限才算上下文超限；否则是上游偶发的空回复
+                  const tooLong = inputTokens > 900000;
+                  diag(
+                    `empty completion (input=${inputTokens}, tooLong=${tooLong})`,
+                  );
+                  return new Response(
+                    JSON.stringify({
+                      type: "error",
+                      error: {
+                        type: "invalid_request_error",
+                        code: tooLong ? "context_too_long" : "empty_completion",
+                        message: tooLong
+                          ? "输入已顶到模型上下文上限，没有余量生成回复。请压缩历史或开启新会话。"
+                          : "上游返回了空回复（未产生任何内容），可重试一次。",
+                      },
+                    }),
+                    {
+                      status: tooLong ? 413 : 502,
+                      headers: { "content-type": "application/json" },
+                    },
+                  );
+                }
+              }
             }
             return res;
           },
@@ -467,20 +586,22 @@ export const FreecodePlugin = async ({ client } = {}) => {
 
         const limit = Number(slots.limit ?? 0);
         const active = Number(slots.active ?? 0);
-        const remaining = Math.max(0, limit - active);
+        // account-slots 是并发槽位（同时在跑的请求数上限），不是用量配额。
+        // 已用的额度上游不通过 CLI 接口暴露，这里只报并发占用，避免误导。
+        const idle = Math.max(0, limit - active);
 
         return {
-          plan: limit > 0 ? `${remaining}/${limit} slots` : "Freecode",
+          plan: "Freecode",
           windows: [
             {
-              name: "免费额度",
+              name: "并发槽位",
               unit: "slots",
-              balance: remaining,
+              remaining: idle,
               limit,
-              display: `${remaining}/${limit} slots`,
+              remainingPercent: limit > 0 ? Math.round((idle / limit) * 100) : null,
+              display: `${active}/${limit} 使用中`,
             },
           ],
-          ...(limit > 0 && { balance: { remaining, unit: "slots" } }),
         };
       },
 
@@ -567,7 +688,10 @@ export const FreecodePlugin = async ({ client } = {}) => {
           cache.set(secret.token, account);
         }
 
-        return fetchCatalog(account, fallback);
+        const catalog = await fetchCatalog(account, fallback);
+        // 目录 key 就是真实模型名；上游 id 记在 MODEL_ALIAS 里，
+        // 请求时由 fetch 换回 free。
+        return catalog;
       },
     },
 
