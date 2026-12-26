@@ -85,7 +85,8 @@ function readSecret(auth) {
       pick("accessToken") ??
       pick("apiKey") ??
       pick("token"),
-    refreshToken: pick("refreshToken"),
+    // 宿主 oauth 凭据的字段叫 refresh，账号导入时可能叫 refreshToken
+    refreshToken: pick("refresh") ?? pick("refreshToken"),
     dpopJwk: asObject(pick("dpopJwk")),
     machineSeed: asObject(pick("machineSeed")),
     installation: pick("installation"),
@@ -286,6 +287,35 @@ export const FreecodePlugin = async ({ client } = {}) => {
             machineIdentity: account.machineIdentity,
           }),
         );
+
+        // 必须把新 token / refresh / expires 回写宿主，否则宿主存的
+        // 仍是旧凭据和旧到期时间，下次启动或换进程又会用过期的 token。
+        // 同时转成 oauth 类型，宿主的 auth.refresh 钩子才会接管后续续期。
+        if (client?.auth?.set) {
+          try {
+            const exp = tokenExpiry(account.accessToken);
+            await client.auth.set({
+              path: { id: PROVIDER },
+              body: {
+                type: "oauth",
+                access: account.accessToken,
+                refresh: account.refreshToken,
+                expires: exp || undefined,
+                keepAlive: true,
+                metadata: {
+                  dpopJwk: JSON.stringify(account.dpopJwk),
+                  machineSeed: JSON.stringify(account.machineSeed),
+                  machineIdentity: account.machineIdentity,
+                  installation: account.installation,
+                  refreshToken: account.refreshToken,
+                },
+              },
+            });
+            diag(`host secret updated, expires=${exp ? new Date(exp).toISOString() : "-"}`);
+          } catch (error) {
+            diag(`host secret update failed: ${error?.message ?? error}`);
+          }
+        }
         return true;
       })().finally(() => {
         account._refreshing = undefined;
@@ -720,9 +750,11 @@ export const FreecodePlugin = async ({ client } = {}) => {
        * 返回值会与 stored 合并，去掉 type 之外的字段原样保留。
        */
       async refresh(stored) {
-        const secret = readSecret({ ...stored, metadata: stored });
+        // stored 顶层是 access / refresh / expires，设备材料在 stored.metadata 里。
+        // readSecret 会同时读这两层；不要再用 metadata: stored 覆盖掉真正的 metadata。
+        const secret = readSecret(stored);
         if (!secret.token || !secret.refreshToken) {
-          return { type: "api", key: secret.token ?? "", keepAlive: false };
+          return { type: "oauth", access: secret.token ?? "", refresh: "", keepAlive: false };
         }
 
         const account = {
@@ -735,8 +767,8 @@ export const FreecodePlugin = async ({ client } = {}) => {
 
         if (!result.ok) {
           return {
-            type: "api",
-            key: secret.token,
+            type: "oauth",
+            access: secret.token,
             refresh: secret.refreshToken,
             keepAlive: false,
           };
@@ -756,8 +788,10 @@ export const FreecodePlugin = async ({ client } = {}) => {
         }).catch(() => {});
 
         return {
-          type: "api",
-          key: result.accessToken,
+          // 宿主会做 { ...auth, ...result, type: "oauth" } 合并，
+          // 因此必须返回 access 而不是 key，否则旧的 access 会留下来。
+          type: "oauth",
+          access: result.accessToken,
           refresh: result.refreshToken ?? secret.refreshToken,
           expires: exp || undefined,
           keepAlive: true,
