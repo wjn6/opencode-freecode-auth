@@ -11,7 +11,7 @@ Freecode 供应商插件，适用于 **magpie** / **Agent2API** / **OpenCode**�
 | 模型目录 | 从 `funded-models` 实时拉取，带 5 分钟缓存 |
 | 登录 | 浏览器设备码授权，或粘贴 access token |
 | 续期 | `refresh_token` 自动换票，宿主后台钩子 + 请求内兜底 |
-| 额度 | `account-slots/status`（并发槽位） |
+| 额度 | `workspace/usage` 的今日已用百分比（与官方卡片一致） |
 | 多账号 | 每账号独立 DPoP 密钥与设备身份 |
 
 ## 安装
@@ -81,7 +81,8 @@ Bun 不会把该上下文带过 `setTimeout` 边界，所以设备码轮询必�
 设备注册  GET  https://api.freecode.sh/api/auth/get-session
 推理      POST https://api.freecode.sh/api/workspace/inference/v1/messages
 模型目录  GET  https://api.freecode.sh/api/workspace/funded-models
-额度槽位  GET  https://api.freecode.sh/api/workspace/account-slots/status
+额度占比  GET  https://api.freecode.sh/api/workspace/usage
+并发槽位  GET  https://api.freecode.sh/api/workspace/account-slots/status
 设备码    POST https://auth.freecode.sh/api/auth/device/code
 续期      POST https://auth.freecode.sh/api/auth/oauth2/token
 ```
@@ -113,6 +114,25 @@ Bun 不会把该上下文带过 `setTimeout` 边界，所以设备码轮询必�
 不是账号或设备。重新授权拿到新 token 即可恢复；同一账号在官方客户端持有另一枚
 token，互不影响。高强度长输出压测容易把这枚 token 打满，测完记得重新授权。
 
+### 额度显示
+
+官方客户端卡片上的百分比来自 `usage.today.usedRatio`：
+
+```json
+{"usage":{"today":{"usedRatio":0.0189,"resetsAt":"2026-12-26T14:34:46.224Z"},
+          "activity":{"windowDays":30,"days":[{"day":"2026-12-26","active":true,"tokens":0}]}}}
+```
+
+`usage` 钩子同时报两项窗口：
+
+| 窗口 | 含义 |
+|---|---|
+| 今日额度 | `usedRatio` 换算的剩余百分比，与官方一致 |
+| 并发槽位 | `account-slots` 的并发上限与在线数，不是用量配额 |
+
+`account-slots` 是「同时在跑的请求数」，不随用量减少；早前误用它当额度，
+才会出现 `3/3 slots` 看着像余额却一直不变的情况。
+
 ## 设备身份
 
 每个账号一份随机 seed（machineId / uuid / serial / hostname / MAC），
@@ -143,9 +163,9 @@ node test/live.mjs      # 按宿主契约驱动插件
 
 ## 已知边界
 
-- `/usage` 需要浏览器会话 cookie，不接受 DPoP token（返回 401），额度改走 `account-slots`
+- `/usage` 需要浏览器会话 cookie，不接受 DPoP token（返回 401）；额度改走 `workspace/usage`
 - 推理端点强制设备验证，纯 token 无法绕过；本插件通过固定设备身份满足它
-- `account-slots` 是并发槽位，不是用量配额；累计用量上游未通过 CLI 接口暴露
+- `account-slots` 是并发槽位，不是用量配额；额度百分比走 `workspace/usage`
 
 ## 许可
 

@@ -18,6 +18,7 @@ import {
   PATH_INFERENCE,
   PATH_PROFILE,
   generateDpopKey,
+  fetchUsage,
   machineIdentityHeader,
   newMachineSeed,
   pollDeviceToken,
@@ -574,34 +575,56 @@ export const FreecodePlugin = async ({ client } = {}) => {
         const account = await prepare(getAuth);
         if (!account) return { windows: [] };
 
-        const slots = await readSlots(account);
-        if (!slots) {
-          return {
-            plan: "Freecode",
-            windows: [
-              { name: "登录态", unit: "", balance: 0, display: "暂时取不到额度" },
-            ],
-          };
+        // 官方卡片上的百分比就是 usedRatio（今日已用比例）
+        const usage = await fetchUsage(account).catch(() => null);
+        const slots = await readSlots(account).catch(() => null);
+
+        const windows = [];
+
+        if (usage) {
+          const usedPercent = Math.round(usage.usedRatio * 1000) / 10;
+          const leftPercent = Math.round(usage.remainingRatio * 1000) / 10;
+          windows.push({
+            name: "今日额度",
+            unit: "%",
+            // 已用百分比：remainingPercent 是「剩余」，这里给剩余比例
+            remainingPercent: leftPercent,
+            display: `已用 ${usedPercent}%`,
+            ...(usage.resetsAt && { resetsAt: usage.resetsAt }),
+          });
         }
 
-        const limit = Number(slots.limit ?? 0);
-        const active = Number(slots.active ?? 0);
-        // account-slots 是并发槽位（同时在跑的请求数上限），不是用量配额。
-        // 已用的额度上游不通过 CLI 接口暴露，这里只报并发占用，避免误导。
-        const idle = Math.max(0, limit - active);
-
-        return {
-          plan: "Freecode",
-          windows: [
-            {
+        if (slots) {
+          const limit = Number(slots.limit ?? 0);
+          const active = Number(slots.active ?? 0);
+          if (limit > 0) {
+            windows.push({
               name: "并发槽位",
               unit: "slots",
-              remaining: idle,
+              remaining: Math.max(0, limit - active),
               limit,
-              remainingPercent: limit > 0 ? Math.round((idle / limit) * 100) : null,
+              remainingPercent: Math.round(((limit - active) / limit) * 100),
               display: `${active}/${limit} 使用中`,
-            },
-          ],
+            });
+          }
+        }
+
+        if (!windows.length) {
+          windows.push({
+            name: "登录态",
+            unit: "",
+            remainingPercent: null,
+            display: "暂时取不到额度",
+          });
+        }
+
+        // balance 是网关「余额列」读的数字字段；给剩余百分比
+        return {
+          plan: "Freecode",
+          windows,
+          ...(usage && {
+            balance: Math.round(usage.remainingRatio * 1000) / 10,
+          }),
         };
       },
 
