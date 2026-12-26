@@ -1,0 +1,30 @@
+{
+  "name": "opencode-freecode-auth",
+  "version": "1.0.0",
+  "description": "Freecode provider plugin for magpie / Agent2API / OpenCode — DPoP-signed access to api.freecode.sh with streaming, usage and token refresh",
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./server": "./index.mjs"
+  },
+  "files": ["index.mjs", "lib/", "README.md"],
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "magpie",
+    "magpie-plugin",
+    "agent2api",
+    "freecode"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "name": "Freecode",
+    "summary": {
+      "en": "Freecode cloud inference as a provider: Anthropic Messages protocol, streaming, live model catalog, free-slot quota and automatic token refresh.",
+      "zh": "把 freecode 云端推理接成供应商：Anthropic Messages 协议、流式对话、实时模型目录、免费槽位额度与 token 自动续期。"
+    },
+    "icon": "https://freecode.sh/favicon.ico",
+    "maxConcurrency": 4
+  }
+}

@@ -1,0 +1,15 @@
+# 本地凭据与日志，绝不入库
+freecode-credential.json
+proof-bundle.json
+pkce-link.txt
+plugin-diag.log
+*.zip
+node_modules/
+.pytest_cache/
+
+# 运行时产物
+*.log
+test/poem-output.txt
+
+# 测试产物
+poem-output.txt
