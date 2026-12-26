@@ -20,7 +20,9 @@ import {
   generateDpopKey,
   machineIdentityHeader,
   newMachineSeed,
+  pollDeviceToken,
   refreshAccessToken,
+  requestDeviceCode,
   registerDevice,
   signedHeaders,
   tokenExpiry,
@@ -67,7 +69,12 @@ function readSecret(auth) {
     return undefined;
   };
   return {
-    token: pick("key") ?? pick("accessToken") ?? pick("apiKey") ?? pick("token"),
+    token:
+      pick("key") ??
+      pick("access") ??
+      pick("accessToken") ??
+      pick("apiKey") ??
+      pick("token"),
     refreshToken: pick("refreshToken"),
     dpopJwk: asObject(pick("dpopJwk")),
     machineSeed: asObject(pick("machineSeed")),
@@ -271,6 +278,66 @@ export const FreecodePlugin = async ({ client } = {}) => {
     auth: {
       provider: PROVIDER,
       methods: [
+        {
+          // 设备码登录：给出授权链接，用户在浏览器里确认后自动拿 token。
+          // 宿主契约：authorize() 返回 { url, method, instructions, callback }
+          type: "oauth",
+          label: "浏览器授权（设备码）",
+          async authorize(_inputs, options = {}) {
+            const device = await requestDeviceCode();
+            diag(`device/code ok, user_code=${device.userCode}`);
+
+            return {
+              url: device.verificationUriComplete,
+              method: "auto",
+              instructions:
+                `在浏览器里打开上面的链接完成授权。\n` +
+                `用户码：${device.userCode}\n` +
+                `有效期：${Math.round(device.expiresIn / 60)} 分钟。授权后本窗口会自动完成。`,
+              async callback(_code, ctx) {
+                const result = await pollDeviceToken(device.deviceCode, {
+                  intervalSeconds: device.intervalSeconds,
+                  expiresIn: device.expiresIn,
+                  signal: ctx?.signal ?? options.signal,
+                  onProgress: (message) => diag(`device poll: ${message}`),
+                });
+
+                if (!result.ok) {
+                  return {
+                    type: "failed",
+                    error:
+                      result.error === "access_denied"
+                        ? "授权被拒绝"
+                        : result.error === "expired_token"
+                          ? "设备码已过期，请重新发起登录"
+                          : `授权失败：${result.error}`,
+                  };
+                }
+
+                const machineSeed = newMachineSeed();
+                const machineIdentity = await machineIdentityHeader(machineSeed);
+                const installation = crypto.randomUUID();
+                const exp = tokenExpiry(result.accessToken);
+
+                diag(`device login ok, exp=${exp ? new Date(exp).toISOString() : "-"}`);
+
+                return {
+                  type: "oauth",
+                  access: result.accessToken,
+                  refresh: result.refreshToken,
+                  expires: exp || undefined,
+                  metadata: {
+                    dpopJwk: JSON.stringify(result.dpopJwk),
+                    machineSeed: JSON.stringify(machineSeed),
+                    machineIdentity,
+                    installation,
+                    refreshToken: result.refreshToken,
+                  },
+                };
+              },
+            };
+          },
+        },
         {
           type: "api",
           label: "Freecode access token",
