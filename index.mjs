@@ -284,7 +284,10 @@ export const FreecodePlugin = async ({ client } = {}) => {
           type: "oauth",
           label: "浏览器授权（设备码）",
           async authorize(_inputs, options = {}) {
-            const device = await requestDeviceCode();
+            // 宿主 fetch 依赖 AsyncLocalStorage 的 provider 上下文；
+            // 在 authorize 里就地绑定，供 callback 的轮询阶段复用。
+            const scopeFetch = globalThis.fetch;
+            const device = await requestDeviceCode({ fetch: scopeFetch });
             diag(`device/code ok, user_code=${device.userCode}`);
 
             return {
@@ -299,6 +302,7 @@ export const FreecodePlugin = async ({ client } = {}) => {
                   intervalSeconds: device.intervalSeconds,
                   expiresIn: device.expiresIn,
                   signal: ctx?.signal ?? options.signal,
+                  fetch: scopeFetch,
                   onProgress: (message) => diag(`device poll: ${message}`),
                 });
 

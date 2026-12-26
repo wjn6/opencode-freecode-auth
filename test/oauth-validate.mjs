@@ -1,5 +1,6 @@
 // 严格按宿主 normalized() 的校验规则验证 oauth 返回，并跑完 device 流。
 import { FreecodePlugin } from "../index.mjs";
+import { writeFileSync, readFileSync, existsSync } from "node:fs";
 
 const plugin = await FreecodePlugin({ client: { auth: { async set() {} } } });
 const oauth = plugin.auth.methods.find((m) => m.type === "oauth");
@@ -32,3 +33,21 @@ if (type === "oauth") {
 console.log(ok ? "PASS: 宿主会接受这份凭据" : "FAIL: 宿主会拒绝");
 console.log("expires:", new Date(cloned.expires).toISOString());
 console.log("metadata keys:", Object.keys(cloned.metadata ?? {}).join(","));
+
+// 登录成功则落盘，后续测试直接用这份凭据
+if (ok && cloned.type === "oauth") {
+  const meta = cloned.metadata ?? {};
+  const next = {
+    accessToken: cloned.access,
+    refreshToken: cloned.refresh,
+    tokenType: "DPoP",
+    expiresAt: Math.floor(cloned.expires / 1000),
+    dpopJwk: JSON.parse(meta.dpopJwk),
+    machineSeed: JSON.parse(meta.machineSeed),
+    machineIdentity: meta.machineIdentity,
+    installation: meta.installation,
+    flow: "device",
+  };
+  writeFileSync("./freecode-credential.json", JSON.stringify(next, null, 2));
+  console.log("written: ./freecode-credential.json (flow=device)");
+}
